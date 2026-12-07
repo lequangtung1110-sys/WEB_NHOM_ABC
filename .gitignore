@@ -1,0 +1,52 @@
+# Môi trường ảo Python
+venv/
+.venv/
+env/
+ENV/
+
+# Byte-code / Cache Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+
+# Biến môi trường & thông tin bảo mật
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+secrets/
+
+# File nén & sao lưu
+*.zip
+*.rar
+*.7z
+*.tar
+*.tar.gz
+
+# Tài liệu cá nhân, báo cáo Word/PDF & file tạm Office
+*.docx
+*.doc
+*.pdf
+~$*
+*.tmp
+
+# Nhật ký & dữ liệu sinh ra khi chạy
+*.log
+logs/
+uploads/
+scratch/
+
+# IDE & Hệ điều hành
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini
