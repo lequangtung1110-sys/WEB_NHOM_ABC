@@ -3,6 +3,7 @@
 import csv
 import io
 from datetime import datetime
+from typing import Optional
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -12,12 +13,14 @@ from app.models import (
     BaoTri,
     CanhBao,
     DanhGia,
+    LoaiThietBi,
     NguoiDung,
     PhieuDangKy,
     PhongTuHoc,
     ThietBi,
     ViPham,
 )
+from app.services.audit_service import log_action
 from app.schemas.management_schema import (
     GuiDanhGiaRequest,
     NghiemThuBaoTriRequest,
@@ -27,7 +30,15 @@ from app.schemas.management_schema import (
 )
 
 
-def add_room(payload: ThemPhongRequest, db: Session) -> dict:
+def add_room(
+    payload: ThemPhongRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được thêm phòng."
+        )
     if db.query(PhongTuHoc).filter(PhongTuHoc.MaPhong == payload.ma_phong).first():
         raise HTTPException(status_code=400, detail="Mã phòng này đã tồn tại.")
     db.add(
@@ -40,13 +51,33 @@ def add_room(payload: ThemPhongRequest, db: Session) -> dict:
             TrangThaiPhucVu="SanSang",
         )
     )
+    log_action(
+        db=db,
+        ma_nguoi_thao_tac=current_user.MaNguoiDung,
+        ten_doi_tuong="PHONG_TU_HOC",
+        ma_ban_ghi=payload.ma_phong,
+        hanh_dong="CREATE",
+        gia_tri_sau={"TenPhong": payload.ten_phong, "SucChua": payload.suc_chua},
+    )
     db.commit()
     return {"message": f"Đã thêm mới phòng {payload.ten_phong}."}
 
 
-def add_device(payload: ThemThietBiRequest, db: Session) -> dict:
+def add_device(
+    payload: ThemThietBiRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được nhập kho thiết bị."
+        )
     if db.query(ThietBi).filter(ThietBi.MaThietBi == payload.ma_thiet_bi).first():
         raise HTTPException(status_code=400, detail="Mã thiết bị này đã tồn tại.")
+    if not db.query(LoaiThietBi).filter(LoaiThietBi.MaLoaiThietBi == payload.ma_loai_thiet_bi).first():
+        raise HTTPException(
+            status_code=400, detail=f"Loại thiết bị {payload.ma_loai_thiet_bi} không tồn tại."
+        )
     db.add(
         ThietBi(
             MaThietBi=payload.ma_thiet_bi,
@@ -58,13 +89,29 @@ def add_device(payload: ThemThietBiRequest, db: Session) -> dict:
             TrangThaiPhucVu="HoatDong",
         )
     )
+    log_action(
+        db=db,
+        ma_nguoi_thao_tac=current_user.MaNguoiDung,
+        ten_doi_tuong="THIET_BI",
+        ma_ban_ghi=payload.ma_thiet_bi,
+        hanh_dong="CREATE",
+        gia_tri_sau={"TenThietBi": payload.ten_thiet_bi, "SoLuongTong": payload.so_luong_tong},
+    )
     db.commit()
     return {
         "message": f"Đã nhập kho {payload.ten_thiet_bi} ({payload.so_luong_tong} {payload.don_vi_tinh})."
     }
 
 
-def create_maintenance(payload: TaoBaoTriRequest, db: Session) -> dict:
+def create_maintenance(
+    payload: TaoBaoTriRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được lập lịch bảo trì."
+        )
     if payload.ket_thuc_du_kien <= payload.bat_dau_du_kien:
         raise HTTPException(
             status_code=400, detail="Thời gian kết thúc bảo trì phải sau thời gian bắt đầu."
@@ -80,7 +127,7 @@ def create_maintenance(payload: TaoBaoTriRequest, db: Session) -> dict:
                 status_code=404, detail=f"Không tìm thấy mã phòng {payload.ma_doi_tuong}."
             )
         ma_phong = p.MaPhong
-    else:
+    elif payload.loai_doi_tuong == "THIET_BI":
         tb = db.query(ThietBi).filter(ThietBi.MaThietBi == payload.ma_doi_tuong).first()
         if not tb:
             raise HTTPException(
@@ -93,6 +140,10 @@ def create_maintenance(payload: TaoBaoTriRequest, db: Session) -> dict:
             )
         ma_tb = tb.MaThietBi
         sl = payload.so_luong_anh_huong
+    else:
+        raise HTTPException(
+            status_code=400, detail="Loại đối tượng bảo trì chỉ chấp nhận PHONG hoặc THIET_BI."
+        )
 
     ma_bt = gen_id("BT")
     db.add(
@@ -106,8 +157,16 @@ def create_maintenance(payload: TaoBaoTriRequest, db: Session) -> dict:
             BatDauDuKien=payload.bat_dau_du_kien,
             KetThucDuKien=payload.ket_thuc_du_kien,
             TrangThaiBaoTri="ChoXuLy",
-            MaCanBoPhuTrach=payload.ma_can_bo,
+            MaCanBoPhuTrach=current_user.MaNguoiDung,
         )
+    )
+    log_action(
+        db=db,
+        ma_nguoi_thao_tac=current_user.MaNguoiDung,
+        ten_doi_tuong="BAO_TRI",
+        ma_ban_ghi=ma_bt,
+        hanh_dong="CREATE",
+        gia_tri_sau={"loai_doi_tuong": payload.loai_doi_tuong, "ma_doi_tuong": payload.ma_doi_tuong},
     )
     db.commit()
     return {
@@ -132,8 +191,15 @@ def list_maintenances(db: Session) -> list[dict]:
 
 
 def complete_maintenance(
-    ma_bao_tri: str, payload: NghiemThuBaoTriRequest, db: Session
+    ma_bao_tri: str,
+    payload: NghiemThuBaoTriRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
 ) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được nghiệm thu bảo trì."
+        )
     bt = (
         db.query(BaoTri)
         .filter(BaoTri.MaBaoTri == ma_bao_tri)
@@ -148,16 +214,38 @@ def complete_maintenance(
     bt.TrangThaiBaoTri = "DaNghiemThu"
     bt.NgayNghiemThu = datetime.now()
     bt.KetQuaNghiemThu = payload.ket_qua_nghiem_thu
+    log_action(
+        db=db,
+        ma_nguoi_thao_tac=current_user.MaNguoiDung,
+        ten_doi_tuong="BAO_TRI",
+        ma_ban_ghi=ma_bao_tri,
+        hanh_dong="COMPLETE",
+        gia_tri_sau={"TrangThaiBaoTri": "DaNghiemThu"},
+    )
     db.commit()
     return {
         "message": f"Đã nghiệm thu xong phiếu {ma_bao_tri} và khôi phục số lượng khả dụng vào kho!"
     }
 
 
-def submit_review(payload: GuiDanhGiaRequest, db: Session) -> dict:
+def submit_review(
+    payload: GuiDanhGiaRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập để gửi đánh giá.")
+    if payload.ma_nguoi_danh_gia and payload.ma_nguoi_danh_gia != current_user.MaNguoiDung:
+        raise HTTPException(
+            status_code=403, detail="Bạn chỉ được gửi đánh giá bằng tài khoản của chính mình."
+        )
     phieu = db.query(PhieuDangKy).filter(PhieuDangKy.MaPhieu == payload.ma_phieu).first()
     if not phieu:
         raise HTTPException(status_code=404, detail="Không tìm thấy phiếu đăng ký.")
+    if phieu.MaNguoiMuon != current_user.MaNguoiDung:
+        raise HTTPException(
+            status_code=403, detail="Bạn chỉ được đánh giá phiếu đăng ký thuộc về mình."
+        )
     if phieu.TrangThaiPhieu != "DaHoanThanh":
         raise HTTPException(
             status_code=400, detail="Chỉ có thể đánh giá các phiếu đã hoàn thành trả đồ."
@@ -170,7 +258,7 @@ def submit_review(payload: GuiDanhGiaRequest, db: Session) -> dict:
         DanhGia(
             MaDanhGia=ma_dg,
             MaPhieu=payload.ma_phieu,
-            MaNguoiDanhGia=phieu.MaNguoiMuon,
+            MaNguoiDanhGia=current_user.MaNguoiDung,
             Diem=payload.diem,
             NoiDung=payload.noi_dung,
         )
@@ -193,12 +281,30 @@ def submit_review(payload: GuiDanhGiaRequest, db: Session) -> dict:
     return {"message": f"Cảm ơn bạn đã gửi đánh giá {payload.diem} sao!{canh_bao_msg}"}
 
 
-def verify_warning(ma_canh_bao: str, db: Session) -> dict:
+def verify_warning(
+    ma_canh_bao: str,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được xác minh cảnh báo."
+        )
     cb = db.query(CanhBao).filter(CanhBao.MaCanhBao == ma_canh_bao).first()
     if not cb:
         raise HTTPException(status_code=404, detail="Không tìm thấy cảnh báo.")
     cb.TrangThaiXacMinh = "DaXacMinh"
+    cb.MaCanBoXacMinh = current_user.MaNguoiDung
+    cb.ThoiDiemXacMinh = datetime.now()
     cb.KetQuaXacMinh = "Cán bộ kỹ thuật đã tiếp nhận và kiểm tra hiện trường"
+    log_action(
+        db=db,
+        ma_nguoi_thao_tac=current_user.MaNguoiDung,
+        ten_doi_tuong="CANH_BAO",
+        ma_ban_ghi=ma_canh_bao,
+        hanh_dong="VERIFY",
+        gia_tri_sau={"TrangThaiXacMinh": "DaXacMinh"},
+    )
     db.commit()
     return {"message": f"Đã xác minh tiếp nhận xử lý cảnh báo {ma_canh_bao}."}
 

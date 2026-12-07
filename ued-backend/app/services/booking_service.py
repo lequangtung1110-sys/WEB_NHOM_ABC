@@ -8,7 +8,8 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.constants import TRANG_THAI_BAO_TRI_KHOA, TRANG_THAI_GIU_CHO
-from app.core.utils import gen_id, resolve_can_bo
+from app.core.utils import gen_id
+from app.services.audit_service import log_action
 from app.models import (
     BaoTri,
     BienBanGiaoNhan,
@@ -119,7 +120,13 @@ def query_available_resources(
     return {"phong_tu_hoc": ds_phong, "thiet_bi": ds_thiet_bi}
 
 
-def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
+def create_booking(
+    payload: TaoPhieuRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập để tạo phiếu đăng ký.")
     if payload.ket_thuc_du_kien <= payload.bat_dau_du_kien:
         raise HTTPException(
             status_code=400, detail="Thời gian trả dự kiến phải sau thời gian nhận."
@@ -129,9 +136,26 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
             status_code=400, detail="Phiếu phải chọn ít nhất 1 phòng hoặc 1 thiết bị."
         )
 
+    if current_user.MaVaiTro in ("SINHVIEN", "GIANGVIEN"):
+        if payload.ma_nguoi_muon and payload.ma_nguoi_muon != current_user.MaNguoiDung:
+            raise HTTPException(
+                status_code=403,
+                detail="Bạn chỉ được phép tạo phiếu đăng ký thuộc về chính mình.",
+            )
+        ma_nguoi_muon = current_user.MaNguoiDung
+    else:
+        ma_nguoi_muon = payload.ma_nguoi_muon or current_user.MaNguoiDung
+
+    phong_ids = [item.ma_phong for item in payload.danh_sach_phong]
+    if len(phong_ids) != len(set(phong_ids)):
+        raise HTTPException(status_code=400, detail="Danh sách phòng đăng ký bị trùng mã phòng.")
+    thiet_bi_ids = [item.ma_thiet_bi for item in payload.danh_sach_thiet_bi]
+    if len(thiet_bi_ids) != len(set(thiet_bi_ids)):
+        raise HTTPException(status_code=400, detail="Danh sách thiết bị đăng ký bị trùng mã thiết bị.")
+
     try:
         nguoi_muon = (
-            db.query(NguoiDung).filter(NguoiDung.MaNguoiDung == payload.ma_nguoi_muon).first()
+            db.query(NguoiDung).filter(NguoiDung.MaNguoiDung == ma_nguoi_muon).first()
         )
         if not nguoi_muon or nguoi_muon.TrangThaiHoSo != "HoatDong":
             raise HTTPException(
@@ -149,6 +173,7 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
                 QuyDinhMuon.HieuLucTu <= datetime.now(),
                 (QuyDinhMuon.HieuLucDen.is_(None)) | (QuyDinhMuon.HieuLucDen > datetime.now()),
             )
+            .order_by(QuyDinhMuon.HieuLucTu.desc())
             .first()
         )
         if not quy_dinh:
@@ -193,6 +218,22 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
                 raise HTTPException(
                     status_code=409,
                     detail=f"Phòng {phong.TenPhong} đã có người đặt trong khung giờ này.",
+                )
+
+            dang_bao_tri_phong = (
+                db.query(BaoTri)
+                .filter(
+                    BaoTri.MaPhong == p_item.ma_phong,
+                    BaoTri.TrangThaiBaoTri.in_(TRANG_THAI_BAO_TRI_KHOA),
+                    BaoTri.BatDauDuKien < payload.ket_thuc_du_kien,
+                    BaoTri.KetThucDuKien > payload.bat_dau_du_kien,
+                )
+                .first()
+            )
+            if dang_bao_tri_phong:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Phòng {phong.TenPhong} đang có lịch bảo trì trong khung giờ này.",
                 )
 
         for tb_item in payload.danh_sach_thiet_bi:
@@ -241,7 +282,7 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
         db.add(
             PhieuDangKy(
                 MaPhieu=ma_phieu,
-                MaNguoiMuon=payload.ma_nguoi_muon,
+                MaNguoiMuon=ma_nguoi_muon,
                 MaQuyDinh=quy_dinh.MaQuyDinh,
                 BatDauDuKien=payload.bat_dau_du_kien,
                 KetThucDuKien=payload.ket_thuc_du_kien,
@@ -270,6 +311,17 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
                 )
             )
 
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="PHIEU_DANG_KY",
+            ma_ban_ghi=ma_phieu,
+            hanh_dong="CREATE",
+            gia_tri_sau={
+                "ma_nguoi_muon": ma_nguoi_muon,
+                "trang_thai": "ChoDuyet",
+            },
+        )
         db.commit()
         return {
             "message": "Đăng ký thành công, phiếu đang chờ cán bộ phê duyệt.",
@@ -284,13 +336,16 @@ def create_booking(payload: TaoPhieuRequest, db: Session) -> dict:
         raise HTTPException(status_code=500, detail=f"Lỗi hệ thống: {str(e)}")
 
 
-def list_bookings(db: Session) -> list[dict]:
-    phieus = (
+def list_bookings(db: Session, current_user: Optional[NguoiDung] = None) -> list[dict]:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập.")
+    q = (
         db.query(PhieuDangKy, NguoiDung.HoTen, NguoiDung.TrangThaiQuyenMuon)
         .join(NguoiDung, PhieuDangKy.MaNguoiMuon == NguoiDung.MaNguoiDung)
-        .order_by(PhieuDangKy.NgayDangKy.desc())
-        .all()
     )
+    if current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        q = q.filter(PhieuDangKy.MaNguoiMuon == current_user.MaNguoiDung)
+    phieus = q.order_by(PhieuDangKy.NgayDangKy.desc()).all()
 
     ket_qua = []
     for p, ho_ten, quyen_muon in phieus:
@@ -340,7 +395,14 @@ def list_bookings(db: Session) -> list[dict]:
     return ket_qua
 
 
-def cancel_booking(ma_phieu: str, payload: HuyPhieuRequest, db: Session) -> dict:
+def cancel_booking(
+    ma_phieu: str,
+    payload: HuyPhieuRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập để hủy phiếu.")
     try:
         phieu = (
             db.query(PhieuDangKy)
@@ -350,12 +412,21 @@ def cancel_booking(ma_phieu: str, payload: HuyPhieuRequest, db: Session) -> dict
         )
         if not phieu:
             raise HTTPException(status_code=404, detail="Không tìm thấy phiếu đăng ký.")
+        if (
+            current_user.MaVaiTro not in ("ADMIN", "CANBO")
+            and phieu.MaNguoiMuon != current_user.MaNguoiDung
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Bạn chỉ được phép hủy phiếu đăng ký thuộc về mình.",
+            )
         if phieu.TrangThaiPhieu not in ["ChoDuyet", "DaDuyet"]:
             raise HTTPException(
                 status_code=400,
                 detail="Chỉ có thể hủy phiếu ở trạng thái Chờ duyệt hoặc Đã duyệt.",
             )
 
+        trang_thai_cu = phieu.TrangThaiPhieu
         phieu.TrangThaiPhieu = "DaHuy"
         phieu.LyDoHuy = payload.ly_do_huy
         db.query(CTDangKyPhong).filter(CTDangKyPhong.MaPhieu == ma_phieu).update(
@@ -363,6 +434,15 @@ def cancel_booking(ma_phieu: str, payload: HuyPhieuRequest, db: Session) -> dict
         )
         db.query(CTDangKyThietBi).filter(CTDangKyThietBi.MaPhieu == ma_phieu).update(
             {"TrangThaiChiTiet": "DaGiaiPhong"}
+        )
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="PHIEU_DANG_KY",
+            ma_ban_ghi=ma_phieu,
+            hanh_dong="CANCEL",
+            gia_tri_truoc={"TrangThaiPhieu": trang_thai_cu},
+            gia_tri_sau={"TrangThaiPhieu": "DaHuy", "LyDoHuy": payload.ly_do_huy},
         )
         db.commit()
         return {"message": f"Đã hủy phiếu {ma_phieu} và giải phóng tài nguyên."}
@@ -374,7 +454,16 @@ def cancel_booking(ma_phieu: str, payload: HuyPhieuRequest, db: Session) -> dict
         raise HTTPException(status_code=500, detail=f"Lỗi hủy phiếu: {str(e)}")
 
 
-def review_booking(ma_phieu: str, payload: DuyetPhieuRequest, db: Session) -> dict:
+def review_booking(
+    ma_phieu: str,
+    payload: DuyetPhieuRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được duyệt phiếu."
+        )
     try:
         phieu = (
             db.query(PhieuDangKy)
@@ -389,7 +478,7 @@ def review_booking(ma_phieu: str, payload: DuyetPhieuRequest, db: Session) -> di
                 status_code=400, detail="Phiếu này không ở trạng thái Chờ duyệt."
             )
 
-        phieu.MaNguoiDuyet = resolve_can_bo(db, payload.ma_can_bo)
+        phieu.MaNguoiDuyet = current_user.MaNguoiDung
         phieu.ThoiDiemDuyet = datetime.now()
 
         if payload.chap_thuan:
@@ -418,6 +507,15 @@ def review_booking(ma_phieu: str, payload: DuyetPhieuRequest, db: Session) -> di
             noi_dung_tb = f"Phiếu {ma_phieu} bị từ chối. Lý do: {payload.ly_do_tu_choi}."
             msg = f"Đã từ chối phiếu {ma_phieu} và giải phóng tài nguyên."
 
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="PHIEU_DANG_KY",
+            ma_ban_ghi=ma_phieu,
+            hanh_dong="APPROVE" if payload.chap_thuan else "REJECT",
+            gia_tri_truoc={"TrangThaiPhieu": "ChoDuyet"},
+            gia_tri_sau={"TrangThaiPhieu": phieu.TrangThaiPhieu},
+        )
         db.commit()
 
         try:
@@ -443,7 +541,16 @@ def review_booking(ma_phieu: str, payload: DuyetPhieuRequest, db: Session) -> di
         raise HTTPException(status_code=500, detail=f"Lỗi duyệt phiếu: {str(e)}")
 
 
-def checkin_booking(ma_phieu: str, payload: CheckInRequest, db: Session) -> dict:
+def checkin_booking(
+    ma_phieu: str,
+    payload: CheckInRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được check-in bàn giao."
+        )
     try:
         phieu = (
             db.query(PhieuDangKy)
@@ -459,7 +566,7 @@ def checkin_booking(ma_phieu: str, payload: CheckInRequest, db: Session) -> dict
                 detail="Chỉ check-in được phiếu đã được phê duyệt (DaDuyet).",
             )
 
-        ma_cb = resolve_can_bo(db, payload.ma_can_bo)
+        ma_cb = current_user.MaNguoiDung
         ma_bb = gen_id("BBG")
         db.add(
             BienBanGiaoNhan(
@@ -499,6 +606,15 @@ def checkin_booking(ma_phieu: str, payload: CheckInRequest, db: Session) -> dict
             )
 
         phieu.TrangThaiPhieu = "DangSuDung"
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="PHIEU_DANG_KY",
+            ma_ban_ghi=ma_phieu,
+            hanh_dong="CHECKIN",
+            gia_tri_truoc={"TrangThaiPhieu": "DaDuyet"},
+            gia_tri_sau={"TrangThaiPhieu": "DangSuDung", "MaBienBan": ma_bb},
+        )
         db.commit()
         return {"message": f"Check-in thành công! Đã lập biên bản giao {ma_bb}."}
     except HTTPException:
@@ -509,7 +625,16 @@ def checkin_booking(ma_phieu: str, payload: CheckInRequest, db: Session) -> dict
         raise HTTPException(status_code=500, detail=f"Lỗi check-in: {str(e)}")
 
 
-def checkout_booking(ma_phieu: str, payload: CheckOutRequest, db: Session) -> dict:
+def checkout_booking(
+    ma_phieu: str,
+    payload: CheckOutRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được check-out thu hồi."
+        )
     try:
         phieu = (
             db.query(PhieuDangKy)
@@ -525,7 +650,7 @@ def checkout_booking(ma_phieu: str, payload: CheckOutRequest, db: Session) -> di
                 detail="Chỉ check-out được phiếu đang sử dụng (DangSuDung).",
             )
 
-        ma_cb = resolve_can_bo(db, payload.ma_can_bo)
+        ma_cb = current_user.MaNguoiDung
         now = datetime.now()
         ma_bb = gen_id("BBT")
         db.add(
@@ -650,6 +775,19 @@ def checkout_booking(ma_phieu: str, payload: CheckOutRequest, db: Session) -> di
             if nguoi_muon:
                 nguoi_muon.TrangThaiQuyenMuon = "BiHanChe"
 
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="PHIEU_DANG_KY",
+            ma_ban_ghi=ma_phieu,
+            hanh_dong="CHECKOUT",
+            gia_tri_truoc={"TrangThaiPhieu": "DangSuDung"},
+            gia_tri_sau={
+                "TrangThaiPhieu": "DaHoanThanh",
+                "MaBienBan": ma_bb,
+                "co_vi_pham": co_vi_pham,
+            },
+        )
         db.commit()
         return {
             "message": f"Check-out hoàn tất! Biên bản thu hồi: {ma_bb}.",
@@ -688,7 +826,16 @@ def list_violations(db: Session) -> list[dict]:
     ]
 
 
-def resolve_violation(ma_vi_pham: str, payload: GiaiQuyetViPhamRequest, db: Session) -> dict:
+def resolve_violation(
+    ma_vi_pham: str,
+    payload: GiaiQuyetViPhamRequest,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> dict:
+    if not current_user or current_user.MaVaiTro not in ("ADMIN", "CANBO"):
+        raise HTTPException(
+            status_code=403, detail="Chỉ Cán bộ quản lý hoặc Admin mới được giải quyết vi phạm."
+        )
     try:
         vp = (
             db.query(ViPham)
@@ -707,6 +854,7 @@ def resolve_violation(ma_vi_pham: str, payload: GiaiQuyetViPhamRequest, db: Sess
         vp.MaBienLai = payload.ma_bien_lai
         vp.TrangThaiXuLy = "DaGiaiQuyet"
         vp.NgayGiaiQuyet = datetime.now()
+        vp.MaCanBoXuLy = current_user.MaNguoiDung
         db.flush()
 
         phieu = db.query(PhieuDangKy).filter(PhieuDangKy.MaPhieu == vp.MaPhieu).first()
@@ -729,6 +877,14 @@ def resolve_violation(ma_vi_pham: str, payload: GiaiQuyetViPhamRequest, db: Sess
                 nguoi_muon.TrangThaiQuyenMuon = "DuocMuon"
                 mo_khoa = True
 
+        log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="VI_PHAM",
+            ma_ban_ghi=ma_vi_pham,
+            hanh_dong="RESOLVE",
+            gia_tri_sau={"MaBienLai": payload.ma_bien_lai, "MoKhoaQuyenMuon": mo_khoa},
+        )
         db.commit()
         return {
             "message": f"Đã xác nhận biên lai {payload.ma_bien_lai}."

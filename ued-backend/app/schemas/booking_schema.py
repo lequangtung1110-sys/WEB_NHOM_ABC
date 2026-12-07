@@ -16,7 +16,7 @@ class ThietBiDatItem(BaseModel):
 
 
 class TaoPhieuRequest(BaseModel):
-    ma_nguoi_muon: str = "ND004"
+    ma_nguoi_muon: Optional[str] = None
     bat_dau_du_kien: datetime
     ket_thuc_du_kien: datetime
     muc_dich: str = Field(..., min_length=3, max_length=250)
@@ -29,13 +29,13 @@ class HuyPhieuRequest(BaseModel):
 
 
 class DuyetPhieuRequest(BaseModel):
-    ma_can_bo: str = "ND002"
+    ma_can_bo: Optional[str] = None
     chap_thuan: bool
     ly_do_tu_choi: Optional[str] = None
 
 
 class CheckInRequest(BaseModel):
-    ma_can_bo: str = "ND002"
+    ma_can_bo: Optional[str] = None
     ghi_chu: Optional[str] = "Bàn giao đầy đủ, tài nguyên hoạt động bình thường"
 
 
@@ -46,7 +46,7 @@ class ThietBiThuHoiItem(BaseModel):
 
 
 class CheckOutRequest(BaseModel):
-    ma_can_bo: str = "ND002"
+    ma_can_bo: Optional[str] = None
     ghi_chu: Optional[str] = "Thu hồi tài nguyên sau sử dụng"
     danh_sach_thiet_bi_tra: List[ThietBiThuHoiItem] = []
 

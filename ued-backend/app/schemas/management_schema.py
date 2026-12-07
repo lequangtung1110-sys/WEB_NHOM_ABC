@@ -29,7 +29,7 @@ class TaoBaoTriRequest(BaseModel):
     so_luong_anh_huong: int = Field(1, gt=0)
     bat_dau_du_kien: datetime
     ket_thuc_du_kien: datetime
-    ma_can_bo: str = "ND002"
+    ma_can_bo: Optional[str] = None
 
 
 class NghiemThuBaoTriRequest(BaseModel):
@@ -38,6 +38,6 @@ class NghiemThuBaoTriRequest(BaseModel):
 
 class GuiDanhGiaRequest(BaseModel):
     ma_phieu: str
-    ma_nguoi_danh_gia: str = "ND004"
+    ma_nguoi_danh_gia: Optional[str] = None
     diem: int = Field(..., ge=1, le=5)
     noi_dung: Optional[str] = ""

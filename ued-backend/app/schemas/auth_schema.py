@@ -1,7 +1,8 @@
 """Schemas của Phân hệ 1: Đăng ký, Đăng nhập, Quản trị tài khoản & Quy định."""
 
 import re
-from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Optional
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -10,6 +11,8 @@ class LoginRequest(BaseModel):
 
 
 class RegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     ho_ten: str = Field(..., min_length=2, max_length=100)
     ma_so_truong: str = Field(..., min_length=3, max_length=25)
     email: str = Field(..., min_length=5, max_length=150)
@@ -56,4 +59,4 @@ class CapNhatQuyDinhRequest(BaseModel):
     phut_cho_nhan: int = Field(..., ge=5)
     phut_huy_truoc: int = Field(60, ge=0)
     phat_tra_tre_moi_gio: float = Field(..., ge=0)
-    ma_admin: str = "ND001"
+    ma_admin: Optional[str] = None

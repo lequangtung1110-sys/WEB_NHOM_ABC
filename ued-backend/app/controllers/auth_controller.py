@@ -7,8 +7,8 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.security import (
     get_current_user,
-    get_optional_user,
     require_permissions,
+    require_roles,
 )
 from app.models import NguoiDung
 from app.schemas.auth_schema import CapNhatQuyDinhRequest, LoginRequest, RegisterRequest
@@ -62,43 +62,70 @@ def danh_sach_nhat_ky(
 
 
 @router.get("/notifications/{ma_nguoi_dung}")
-def danh_sach_thong_bao(ma_nguoi_dung: str, db: Session = Depends(get_db)):
-    return auth_service.list_notifications(ma_nguoi_dung, db)
+def danh_sach_thong_bao(
+    ma_nguoi_dung: str,
+    current_user: NguoiDung = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return auth_service.list_notifications(ma_nguoi_dung, db, current_user=current_user)
 
 
 @router.get("/users")
-def danh_sach_nguoi_dung(db: Session = Depends(get_db)):
+def danh_sach_nguoi_dung(
+    _: NguoiDung = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+):
     return auth_service.list_users(db)
 
 
 @router.post("/users/{ma_nguoi_dung}/toggle-status")
 def khoa_mo_tai_khoan(
     ma_nguoi_dung: str,
-    current_user: Optional[NguoiDung] = Depends(get_optional_user),
+    current_user: NguoiDung = Depends(require_roles("ADMIN")),
     db: Session = Depends(get_db),
 ):
-    actor_id = current_user.MaNguoiDung if current_user else None
-    return auth_service.toggle_user_status(ma_nguoi_dung, db, actor_id=actor_id)
+    return auth_service.toggle_user_status(
+        ma_nguoi_dung, db, actor_id=current_user.MaNguoiDung
+    )
 
 
 @router.get("/rules")
-def quy_dinh_hien_hanh(db: Session = Depends(get_db)):
+def quy_dinh_hien_hanh(
+    _: NguoiDung = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     return auth_service.get_active_rule(db)
 
 
 @router.post("/rules")
 def cap_nhat_quy_dinh(
     payload: CapNhatQuyDinhRequest,
-    current_user: Optional[NguoiDung] = Depends(get_optional_user),
+    current_user: NguoiDung = Depends(require_roles("ADMIN")),
     db: Session = Depends(get_db),
 ):
-    actor_id = current_user.MaNguoiDung if current_user else None
-    return auth_service.update_active_rule(payload, db, actor_id=actor_id)
+    return auth_service.update_active_rule(
+        payload, db, actor_id=current_user.MaNguoiDung
+    )
 
 
 @router.post("/run-cronjob")
-def chay_tac_vu_tu_dong(db: Session = Depends(get_db)):
+def chay_tac_vu_tu_dong(
+    current_user: NguoiDung = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+):
     res = scheduler_service.execute_background_tasks(db)
+    try:
+        audit_service.log_action(
+            db=db,
+            ma_nguoi_thao_tac=current_user.MaNguoiDung,
+            ten_doi_tuong="HE_THONG",
+            ma_ban_ghi="CRONJOB",
+            hanh_dong="RUN_CRONJOB",
+            gia_tri_sau={"da_huy": len(res["da_huy"]), "nhac_han": res["nhac_han"]},
+            auto_commit=True,
+        )
+    except Exception:
+        db.rollback()
     return {
         "message": (
             f"Quét tự động hoàn tất: Hủy {len(res['da_huy'])} phiếu quá hạn nhận "

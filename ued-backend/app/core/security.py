@@ -96,6 +96,7 @@ def verify_access_token(token: str) -> dict:
     ).digest()
 
     try:
+        header = json.loads(_b64url_decode(header_b64).decode("utf-8"))
         actual_sig = _b64url_decode(sig_b64)
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
     except Exception:
@@ -104,10 +105,22 @@ def verify_access_token(token: str) -> dict:
             detail="Không thể giải mã phiên đăng nhập.",
         )
 
+    if header.get("alg") != "HS256" or header.get("typ") != "JWT":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Thuật toán xác thực token không hợp lệ.",
+        )
+
     if not hmac.compare_digest(actual_sig, expected_sig):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Chữ ký phiên đăng nhập không hợp lệ.",
+        )
+
+    if not isinstance(payload.get("sub"), str) or not payload.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Thông tin định danh trong token không hợp lệ.",
         )
 
     if int(payload.get("exp", 0)) < int(time.time()):
@@ -164,6 +177,12 @@ def get_current_user(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Hồ sơ tài khoản đang bị tạm khóa.",
+        )
+    vai_tro = db.query(VaiTro).filter(VaiTro.MaVaiTro == user.MaVaiTro).first()
+    if vai_tro is not None and not vai_tro.ConHieuLuc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Vai trò tài khoản hiện không còn hiệu lực.",
         )
     return user
 

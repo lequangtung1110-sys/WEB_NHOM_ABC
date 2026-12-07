@@ -91,7 +91,7 @@ def login_user(payload: LoginRequest, db: Session) -> dict:
         .filter(
             or_(
                 NguoiDung.MaSoTruong == tk,
-                NguoiDung.EmailTruong == tk,
+                NguoiDung.EmailTruong == tk.lower(),
                 NguoiDung.MaNguoiDung == tk,
             )
         )
@@ -105,6 +105,8 @@ def login_user(payload: LoginRequest, db: Session) -> dict:
         raise HTTPException(status_code=403, detail="Tài khoản này đang bị tạm khóa hồ sơ.")
 
     vai_tro = db.query(VaiTro).filter(VaiTro.MaVaiTro == user.MaVaiTro).first()
+    if vai_tro is not None and not vai_tro.ConHieuLuc:
+        raise HTTPException(status_code=403, detail="Vai trò tài khoản hiện không còn hiệu lực.")
     quyen = get_user_permissions(db, user.MaVaiTro)
     access_token = create_access_token(user.MaNguoiDung, user.MaVaiTro)
 
@@ -196,7 +198,17 @@ def list_roles_and_permissions(db: Session) -> dict:
     }
 
 
-def list_notifications(ma_nguoi_dung: str, db: Session) -> list[dict]:
+def list_notifications(
+    ma_nguoi_dung: str,
+    db: Session,
+    current_user: Optional[NguoiDung] = None,
+) -> list[dict]:
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập.")
+    if current_user.MaVaiTro != "ADMIN" and current_user.MaNguoiDung != ma_nguoi_dung:
+        raise HTTPException(
+            status_code=403, detail="Bạn không có quyền xem thông báo của người dùng khác."
+        )
     items = (
         db.query(ThongBao)
         .filter(ThongBao.MaNguoiNhan == ma_nguoi_dung)
@@ -237,6 +249,12 @@ def toggle_user_status(
     db: Session,
     actor_id: Optional[str] = None,
 ) -> dict:
+    if not actor_id:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập để thực hiện thao tác.")
+    if actor_id == ma_nguoi_dung:
+        raise HTTPException(
+            status_code=400, detail="Không thể tự khóa tài khoản đang đăng nhập."
+        )
     user = db.query(NguoiDung).filter(NguoiDung.MaNguoiDung == ma_nguoi_dung).first()
     if not user:
         raise HTTPException(status_code=404, detail="Không tìm thấy người dùng.")
@@ -314,6 +332,8 @@ def update_active_rule(
     db: Session,
     actor_id: Optional[str] = None,
 ) -> dict:
+    if not actor_id:
+        raise HTTPException(status_code=401, detail="Yêu cầu đăng nhập để ban hành quy định.")
     try:
         now = datetime.now()
         qd_cu = (
@@ -327,7 +347,7 @@ def update_active_rule(
         for item in qd_cu:
             item.HieuLucDen = now
 
-        ma_nguoi_cap_nhat = actor_id or payload.ma_admin
+        ma_nguoi_cap_nhat = actor_id
         ma_moi = gen_id("QD", max_len=16)
         db.add(
             QuyDinhMuon(
